@@ -240,8 +240,24 @@ pub fn read_chunk_from<R: Read>(reader: &mut R) -> Result<Option<StreamedChunk>>
         });
     }
 
-    let mut data = vec![0u8; length];
-    read_exact_or_truncated(reader, &mut data, "Data field")?;
+    // SECURITY (CWE-789): `length` is attacker-controlled and, for a
+    // stream, nothing bounds it except `MAX_DECOMPRESSED_CHUNK_SIZE`
+    // (1 GiB). Pre-allocating `vec![0u8; length]` would let a ~13-byte
+    // forged header force a 1 GiB allocation before a single `Data` byte
+    // is verified to exist. Reading through `Read::take` into a `Vec`
+    // that grows only as bytes actually arrive keeps memory proportional
+    // to what the stream really delivered.
+    let mut data = Vec::new();
+    let got = reader
+        .by_ref()
+        .take(length as u64)
+        .read_to_end(&mut data)
+        .map_err(CafeError::Io)?;
+    if got != length {
+        return Err(CafeError::TruncatedFile(
+            "stream ended while reading Data field".into(),
+        ));
+    }
 
     let mut crc_bytes = [0u8; 4];
     read_exact_or_truncated(reader, &mut crc_bytes, "CRC32 field")?;
@@ -478,6 +494,21 @@ mod tests {
             result,
             Err(CafeError::DecompressionLimitExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn test_read_chunk_from_large_declared_length_with_short_stream_is_truncated() {
+        // Length (512 MiB) is under the 1 GiB ceiling, but the stream holds
+        // only 4 Data bytes. Must fail as TruncatedFile without having
+        // allocated anything close to the declared size.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(512u32 * 1024 * 1024).to_be_bytes());
+        buf.extend_from_slice(b"IDAT");
+        buf.push(0x00);
+        buf.extend_from_slice(&[1, 2, 3, 4]);
+        let mut cursor = std::io::Cursor::new(&buf);
+        let result = read_chunk_from(&mut cursor);
+        assert!(matches!(result, Err(CafeError::TruncatedFile(_))));
     }
 
     #[test]
