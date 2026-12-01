@@ -1,12 +1,13 @@
 //! `IHDR` chunk (spec section 4.1): the mandatory, always-first,
 //! always-uncompressed header chunk.
 
-use crate::chunk::{read_chunk, write_chunk, ReadChunk};
+use crate::chunk::{read_chunk, read_chunk_from, write_chunk, ReadChunk, StreamedChunk};
 use crate::constants::{
     channels_for_color_type, is_valid_sample_format_bit_depth, COMPRESSION_METHOD_RESERVED_MASK,
     IHDR_PAYLOAD_LEN,
 };
 use crate::error::{CafeError, Result};
+use std::io::Read;
 
 /// A parsed, spec-validated `IHDR` payload (spec section 4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +136,34 @@ pub fn read_ihdr(buf: &[u8], offset: usize) -> Result<(Ihdr, usize)> {
     Ok((ihdr, next_offset))
 }
 
+/// Streaming counterpart to [`read_ihdr`]: reads and validates the `IHDR`
+/// chunk from an arbitrary [`std::io::Read`] stream (normally positioned
+/// immediately after the 9-byte signature) instead of an in-memory buffer.
+/// Returns [`CafeError::TruncatedFile`] (via [`read_chunk_from`] returning
+/// `Ok(None)`) if the stream ends before any chunk is found at all — an
+/// `IHDR` is always mandatory, so a clean EOF here is still an error,
+/// unlike [`read_chunk_from`]'s own "no more chunks" contract for chunks
+/// after the first.
+pub fn read_ihdr_from<R: Read>(reader: &mut R) -> Result<Ihdr> {
+    let StreamedChunk {
+        chunk_type, data, ..
+    } = read_chunk_from(reader)?.ok_or_else(|| {
+        CafeError::TruncatedFile("stream ended before any IHDR chunk was found".into())
+    })?;
+
+    if &chunk_type != b"IHDR" {
+        return Err(CafeError::UnexpectedChunkType {
+            expected: "IHDR".to_string(),
+            found: String::from_utf8_lossy(&chunk_type).to_string(),
+        });
+    }
+
+    let ihdr = Ihdr::from_payload(&data)?;
+    ihdr.validate()?;
+
+    Ok(ihdr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +275,40 @@ mod tests {
         let bytes = write_chunk(b"IHDR", 0x00, &ihdr.to_payload());
         let result = read_ihdr(&bytes, 0);
         assert!(matches!(result, Err(CafeError::InvalidIhdr(_))));
+    }
+
+    #[test]
+    fn test_read_ihdr_from_matches_read_ihdr() {
+        let ihdr = sample_ihdr();
+        let bytes = ihdr.to_chunk_bytes();
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let parsed = read_ihdr_from(&mut cursor).unwrap();
+        assert_eq!(parsed, ihdr);
+    }
+
+    #[test]
+    fn test_read_ihdr_from_rejects_wrong_chunk_type() {
+        let bytes = write_chunk(b"IDAT", 0x00, &[0u8; IHDR_PAYLOAD_LEN]);
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let result = read_ihdr_from(&mut cursor);
+        assert!(matches!(result, Err(CafeError::UnexpectedChunkType { .. })));
+    }
+
+    #[test]
+    fn test_read_ihdr_from_propagates_validation_error() {
+        let mut ihdr = sample_ihdr();
+        ihdr.width = 0;
+        let bytes = write_chunk(b"IHDR", 0x00, &ihdr.to_payload());
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let result = read_ihdr_from(&mut cursor);
+        assert!(matches!(result, Err(CafeError::InvalidIhdr(_))));
+    }
+
+    #[test]
+    fn test_read_ihdr_from_empty_stream_is_truncated_file() {
+        let mut cursor = std::io::Cursor::new(&[] as &[u8]);
+        let result = read_ihdr_from(&mut cursor);
+        assert!(matches!(result, Err(CafeError::TruncatedFile(_))));
     }
 
     #[test]

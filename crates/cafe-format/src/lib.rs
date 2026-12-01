@@ -18,11 +18,11 @@ pub mod plte;
 pub mod signature;
 pub mod xmpd;
 
-pub use chunk::{read_chunk, write_chunk, ReadChunk};
+pub use chunk::{read_chunk, read_chunk_from, write_chunk, ReadChunk, StreamedChunk};
 pub use error::{CafeError, Result};
 pub use idim::Idim;
-pub use ihdr::{read_ihdr, Ihdr};
+pub use ihdr::{read_ihdr, read_ihdr_from, Ihdr};
 pub use json::JsonChunk;
 pub use plte::Plte;
-pub use signature::validate_signature;
+pub use signature::{validate_signature, validate_signature_from};
 pub use xmpd::Xmpd;
