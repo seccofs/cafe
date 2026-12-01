@@ -57,6 +57,23 @@ pub fn walk_chunks(buf: &[u8]) -> cafe_format::Result<Vec<ChunkInfo>> {
     Ok(chunks)
 }
 
+/// Fully validates a `.cafe` stream by decoding every tile with
+/// [`cafe_codec::Decoder`] and discarding the pixels as it goes, returning
+/// the number of tiles decoded.
+///
+/// This is `cafe verify`'s "full decode" check. It accepts and rejects
+/// exactly the files `cafe_codec::decode_bytes` does (both share one
+/// validation path, and `cafe-codec`'s robustness tests assert they agree),
+/// but never allocates the whole-image pixel buffer: memory stays at one
+/// tile plus metadata instead of `width * height * bytes_per_pixel`.
+pub fn validate_by_streaming_decode<R: std::io::Read>(reader: R) -> cafe_codec::Result<usize> {
+    let mut decoder = cafe_codec::Decoder::new(reader)?;
+    let mut tiles = 0usize;
+    while decoder.next_tile()?.is_some() {
+        tiles += 1;
+    }
+    Ok(tiles)
+}
 /// Extracts just the predictor code byte prefixing each row of a
 /// (already decompressed) `IDAT` payload (spec section 4.4: `for each
 /// row: [predictor code: 1 byte][filtered row: bytes_per_row bytes]`),
@@ -137,5 +154,56 @@ mod tests {
         let payload = vec![5u8, 1, 2, 3]; // only one full row present
         let codes = read_predictor_codes(&payload, 2, 3);
         assert_eq!(codes, vec![5]);
+    }
+
+    #[test]
+    fn test_validate_by_streaming_decode_counts_tiles() {
+        let raw: Vec<u8> = (0..(9 * 9)).map(|i| (i * 7 % 251) as u8).collect();
+        let buf = cafe_codec::encode_bytes(
+            9,
+            9,
+            8,
+            cafe_format::constants::SAMPLE_FORMAT_UINT,
+            cafe_format::constants::COLOR_TYPE_GRAY,
+            &raw,
+            cafe_codec::EncoderOptions {
+                tile_size: Some((4, 4)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(validate_by_streaming_decode(buf.as_slice()).unwrap(), 9);
+    }
+
+    #[test]
+    fn test_validate_by_streaming_decode_agrees_with_decode_bytes_on_corruption() {
+        let raw = vec![10u8, 20, 30, 40];
+        let buf = cafe_codec::encode_bytes(
+            2,
+            2,
+            8,
+            cafe_format::constants::SAMPLE_FORMAT_UINT,
+            cafe_format::constants::COLOR_TYPE_GRAY,
+            &raw,
+            cafe_codec::EncoderOptions::default(),
+        )
+        .unwrap();
+        assert!(validate_by_streaming_decode(buf.as_slice()).is_ok());
+        // Every truncation and every single-byte corruption: same verdict.
+        for len in 0..buf.len() {
+            assert!(
+                validate_by_streaming_decode(&buf[..len]).is_err(),
+                "len {len}"
+            );
+        }
+        for i in 0..buf.len() {
+            let mut bad = buf.clone();
+            bad[i] ^= 0xFF;
+            assert_eq!(
+                validate_by_streaming_decode(bad.as_slice()).is_ok(),
+                cafe_codec::decode_bytes(&bad).is_ok(),
+                "byte {i}"
+            );
+        }
     }
 }

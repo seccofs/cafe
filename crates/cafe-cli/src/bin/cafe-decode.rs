@@ -2,7 +2,7 @@
 //!
 //! Scope (`AGENTS.md` Phase 9, extended by the HDR-CLI-support and
 //! 16-bit-CLI-support follow-ups): reads a `.cafe` file via
-//! `cafe_codec::decode_bytes`, writes a uint8/uint16 PNG (via `png_io`) or
+//! `cafe_codec::decode_reader` (streaming), writes a uint8/uint16 PNG (via `png_io`) or
 //! a float32 HDR image such as `.exr` (via `hdr_io`) through the `image`
 //! crate. Which bridge applies is decided by the decoded `Ihdr`'s
 //! `sample_format` (`SAMPLE_FORMAT_FLOAT` -> `hdr_io`, `SAMPLE_FORMAT_UINT`
@@ -12,7 +12,7 @@
 //! `OpenExrEncoder`).
 
 use cafe_cli::{cafe_pixels_to_dynamic_image, cafe_pixels_to_dynamic_image_hdr};
-use cafe_codec::decode_bytes;
+use cafe_codec::decode_reader;
 use cafe_format::constants::SAMPLE_FORMAT_FLOAT;
 use std::env;
 use std::process::ExitCode;
@@ -92,8 +92,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 fn run(args: &Args) -> Result<(), String> {
     let input = &args.input;
     let output = &args.output;
-    let buf = std::fs::read(input).map_err(|e| format!("failed to read {input:?}: {e}"))?;
-    let img = decode_bytes(&buf).map_err(|e| format!("decode failed: {e}"))?;
+    // Streamed (`Decoder<R>`): the compressed file is read tile by tile
+    // instead of being loaded into memory whole first.
+    let file = std::fs::File::open(input).map_err(|e| format!("failed to read {input:?}: {e}"))?;
+    let img =
+        decode_reader(std::io::BufReader::new(file)).map_err(|e| format!("decode failed: {e}"))?;
 
     if let Some(path) = &args.extract_exif {
         match &img.exif {

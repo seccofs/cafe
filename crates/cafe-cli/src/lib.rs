@@ -16,7 +16,7 @@ pub mod chunks;
 pub mod hdr_io;
 pub mod png_io;
 
-pub use chunks::{read_predictor_codes, walk_chunks, ChunkInfo};
+pub use chunks::{read_predictor_codes, validate_by_streaming_decode, walk_chunks, ChunkInfo};
 pub use hdr_io::{cafe_pixels_to_dynamic_image_hdr, dynamic_image_to_cafe_pixels_hdr, HdrIoError};
 pub use png_io::{
     cafe_pixels_to_dynamic_image, dynamic_image_to_cafe_pixels, CafePixels, PngIoError,

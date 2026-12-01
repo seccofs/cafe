@@ -28,7 +28,7 @@ encode/decode, and metadata chunks (`cafe-codec`), fuzzing/proptest
 robustness coverage, a real CLI (`cafe-cli`: `inspect`/`verify`/`explain`/
 `benchmark` plus `cafe-encode`/`cafe-decode`, both with HDR/16-bit/metadata
 support), and a benchmark harness (`cafe-bench`) are all implemented and
-tested (356 tests across the workspace).
+tested (358 tests across the workspace).
 
 Running `cargo run -p cafe-cli --bin cafe -- benchmark` against the full
 24-entry `corpus/manifest.json` (8 synthetic gradient/pixelart/texture/

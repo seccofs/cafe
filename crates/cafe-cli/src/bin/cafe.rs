@@ -272,8 +272,10 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     }
 
     // Full decode is the strongest check: exercises everything above plus
-    // tile assembly and predictor validity.
-    if let Err(e) = cafe_codec::decode_bytes(&buf) {
+    // tile decompression and predictor validity. Done through the streaming
+    // `Decoder`, which discards each tile as it goes, so verifying a large
+    // image never allocates its whole pixel buffer.
+    if let Err(e) = cafe_cli::validate_by_streaming_decode(buf.as_slice()) {
         errors.push(format!("full decode: {e}"));
     }
 

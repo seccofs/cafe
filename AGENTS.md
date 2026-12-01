@@ -1825,6 +1825,49 @@ binaries.
       warnings`, `cargo doc --workspace --no-deps` with `RUSTDOCFLAGS=-D
       warnings`, and `cargo +nightly check --manifest-path
       fuzz/Cargo.toml` pass cleanly.
+- [x] **Streaming in `cafe-cli` (post-`Decoder<R>` follow-up).** The
+      previous phase left "`cafe-cli` still reads whole files" as undone
+      because no benchmark justified it. A throwaway PoC (since deleted)
+      measured it first, per "every feature proves itself with a benchmark
+      first", on a 6144x6144 RGBA image (144 MiB raw, 34 MiB `.cafe`, 256x256
+      tiles, release build): peak memory for `decode_bytes` was 224 MiB,
+      `decode_reader` 156 MiB (it still builds the full pixel buffer, so the
+      saving is only the compressed file, ~68 MiB), and a "decode every tile,
+      keep nothing" pass 46 MiB (-79%) at the cost of ~+130 ms (390 -> 520 ms,
+      +33%). So streaming is a clear memory win exactly where the whole
+      pixel buffer is not needed, and a modest one where it is.
+
+      **Scope decision, from those numbers:** `cafe verify`'s full-decode
+      check now goes through a new `cafe_cli::validate_by_streaming_decode`
+      (drives `Decoder<R>`, discards every tile, returns the tile count), so
+      verifying a large image no longer allocates its pixel buffer. It
+      accepts and rejects exactly what `decode_bytes` does (a test sweeps
+      every truncation and every single-byte corruption of a small file
+      and requires the same verdict). `cafe-decode` now opens the input as a
+      `BufReader<File>` and calls `decode_reader`, saving the compressed-file
+      copy; the output PNG/EXR still needs the whole pixel buffer, so this
+      is the modest case above. Left alone on purpose: `cafe inspect`/
+      `explain` (they need random access to every chunk's payload, and
+      `walk_chunks` already works on the slice path, which the PoC also
+      showed to be faster than `read_chunk_from`: ~1 ms vs ~76 ms of chunk
+      framing for the same file once the data is already in memory), and
+      `cafe verify`'s own chunk-framing checks, which still read the file
+      once because they report several independent problems rather than
+      stopping at the first. The `image` crate's own `DynamicImage::save`
+      is not tile-streaming, so true end-to-end bounded memory for
+      `cafe-decode` would need a different output path; not attempted.
+
+      Verified end to end with the release binaries on real corpus files
+      (a 64x64 Z-order tiled photo, a 256-entry-palette line-art image, and
+      the RGB32F `Cannon.exr`): encode -> `cafe-decode` -> `cafe verify`
+      OK for all three, and re-encoding each decoded output reproduced the
+      original `.cafe` byte for byte; a file with one flipped byte is
+      rejected by both `verify` and `cafe-decode` (exit 1, no output file
+      written). 2 new tests in `cafe-cli`, for 358 total workspace tests
+      (up from 356). All workspace tests, `cargo fmt --all --check`,
+      `cargo clippy --workspace --all-targets -- -D warnings`, and
+      `cargo doc --workspace --no-deps` with `RUSTDOCFLAGS=-D warnings`
+      pass cleanly.
 ## Commands
 
 ```bash
