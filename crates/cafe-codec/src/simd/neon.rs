@@ -10,8 +10,8 @@
 //!
 //! **Validation note (per `AGENTS.md`):** this module is cross-compiled
 //! and `cargo check`-verified for `aarch64-unknown-linux-gnu` locally
-//! (no ARM hardware available in this environment), with real
-//! byte-for-byte parity execution deferred to CI on an actual aarch64
+//! (no ARM hardware available in this environment); real
+//! byte-for-byte parity execution happens in CI on an actual aarch64
 //! runner — see `.github/workflows/ci.yml`'s `simd-parity-aarch64` job.
 
 use std::arch::aarch64::*;

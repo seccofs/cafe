@@ -86,140 +86,121 @@ struct ParsedFile {
     idat_chunks: Vec<cafe_format::ReadChunk>,
 }
 
-/// Runs the sequential chunk-framing/validation pass shared by
-/// [`decode_bytes`] and [`decode_bytes_parallel`]. See [`ParsedFile`]'s
-/// doc comment for why `IDAT` decompression/unfiltering itself is not
-/// done here.
-fn parse_chunks(buf: &[u8]) -> Result<ParsedFile> {
-    let mut offset = validate_signature(buf)?;
-    let (ihdr, next) = read_ihdr(buf, offset)?;
-    offset = next;
+/// Everything a `.cafe` file's chunk sequence accumulates before (and
+/// between) `IDAT`s: the validated header, optional `iDIM`/`PLTE`, and the
+/// four ancillary metadata chunks. Shared by the whole-buffer path
+/// ([`parse_chunks`]) and the streaming path ([`Decoder`]) so the two can
+/// never drift on what a valid non-`IDAT` chunk is, how duplicates are
+/// treated, or which ordering rules apply (spec section 5).
+struct ChunkState {
+    ihdr: Ihdr,
+    /// Direct bytes per pixel (channels * bytes_per_sample), ignoring any
+    /// palette — see [`ChunkState::build_layout`] for the effective value.
+    bpp: u32,
+    idim: Option<Idim>,
+    plte: Option<Plte>,
+    exif: Option<Vec<u8>>,
+    json_chunks: Vec<JsonChunk>,
+    icc_profile: Option<Vec<u8>>,
+    xmp: Option<Xmpd>,
+    /// Set once the first `IDAT` has been seen; `iDIM`/`PLTE` arriving
+    /// after that violate spec section 5's mandatory chunk order.
+    seen_idat: bool,
+}
 
-    let bpp = ihdr.bytes_per_pixel().ok_or_else(|| {
-        CodecError::Format(cafe_format::CafeError::InvalidIhdr(format!(
-            "no channel count for color_type={}",
-            ihdr.color_type
-        )))
-    })?;
+impl ChunkState {
+    fn new(ihdr: Ihdr) -> Result<Self> {
+        let bpp = ihdr.bytes_per_pixel().ok_or_else(|| {
+            CodecError::Format(cafe_format::CafeError::InvalidIhdr(format!(
+                "no channel count for color_type={}",
+                ihdr.color_type
+            )))
+        })?;
+        Ok(Self {
+            ihdr,
+            bpp,
+            idim: None,
+            plte: None,
+            exif: None,
+            json_chunks: Vec::new(),
+            icc_profile: None,
+            xmp: None,
+            seen_idat: false,
+        })
+    }
 
-    let mut idim: Option<Idim> = None;
-    let mut plte: Option<Plte> = None;
-    let mut layout: Option<(TileLayout, u32)> = None;
-    let mut idat_chunks: Vec<cafe_format::ReadChunk> = Vec::new();
-    let mut saw_iend = false;
-
-    // Ancillary metadata (spec sections 4.5-4.8), collected as chunks are
-    // encountered. Per spec section 8.4, malformed *content* in any of
-    // these never aborts decoding — only a genuine framing error (caught
-    // by `read_chunk`/`decompress_with_limit` before we even get here)
-    // does. Single-instance types (eXIF/iCCP/xMPd) keep only the first
-    // occurrence (spec section 4.5's explicit rule, applied consistently
-    // to iCCP/xMPd too since the spec doesn't call out different
-    // behavior for them).
-    let mut exif: Option<Vec<u8>> = None;
-    let mut json_chunks: Vec<JsonChunk> = Vec::new();
-    let mut icc_profile: Option<Vec<u8>> = None;
-    let mut xmp: Option<Xmpd> = None;
-
-    while offset < buf.len() {
-        let chunk = read_chunk(buf, offset)?;
-        offset = chunk.next_offset;
-
-        match &chunk.chunk_type {
+    /// Handles every chunk type other than `IDAT`/`IEND` (which the two
+    /// callers drive themselves, since their `IDAT` handling differs:
+    /// collect-then-decode vs. decode-as-it-arrives).
+    ///
+    /// Per spec section 8.4, malformed *content* in any ancillary
+    /// metadata chunk never aborts decoding — only a genuine framing
+    /// error (caught by the chunk reader/`decompress_chunk` before the
+    /// content is even parsed) does. Single-instance types
+    /// (eXIF/iCCP/xMPd) keep only the first occurrence (spec section
+    /// 4.5's explicit rule, applied consistently to iCCP/xMPd too since
+    /// the spec doesn't call out different behavior for them).
+    fn handle_other(&mut self, chunk_type: &[u8; 4], flag: u8, data: &[u8]) -> Result<()> {
+        match chunk_type {
             b"iDIM" => {
-                if idim.is_some() {
+                if self.idim.is_some() {
                     return Err(CodecError::TilingMismatch(
                         "duplicate iDIM chunk (spec section 4.2: single instance per file)".into(),
                     ));
                 }
-                if !idat_chunks.is_empty() {
+                if self.seen_idat {
                     return Err(CodecError::TilingMismatch(
                         "iDIM chunk must appear before the first IDAT (spec section 5's \
                          mandatory chunk order)"
                             .into(),
                     ));
                 }
-                let payload = crate::zstd_codec::decompress_chunk(chunk.flag, &chunk.data)?;
+                let payload = crate::zstd_codec::decompress_chunk(flag, data)?;
                 let parsed = Idim::from_payload(&payload)?;
-                parsed.validate(ihdr.width, ihdr.height)?;
-                idim = Some(parsed);
+                parsed.validate(self.ihdr.width, self.ihdr.height)?;
+                self.idim = Some(parsed);
             }
             b"PLTE" => {
-                if plte.is_some() {
+                if self.plte.is_some() {
                     return Err(CodecError::TilingMismatch(
                         "duplicate PLTE chunk (spec section 4.3: single instance per file)".into(),
                     ));
                 }
-                if !idat_chunks.is_empty() {
+                if self.seen_idat {
                     return Err(CodecError::TilingMismatch(
                         "PLTE chunk must appear before the first IDAT (spec section 5's \
                          mandatory chunk order)"
                             .into(),
                     ));
                 }
-                let payload = crate::zstd_codec::decompress_chunk(chunk.flag, &chunk.data)?;
-                let parsed = Plte::from_payload(&payload, ihdr.color_type)?;
-                parsed.validate(ihdr.color_type, ihdr.bit_depth)?;
-                plte = Some(parsed);
+                let payload = crate::zstd_codec::decompress_chunk(flag, data)?;
+                let parsed = Plte::from_payload(&payload, self.ihdr.color_type)?;
+                parsed.validate(self.ihdr.color_type, self.ihdr.bit_depth)?;
+                self.plte = Some(parsed);
             }
             b"eXIF" => {
-                // Spec section 4.5: "a decoder finding more than one must
-                // consider only the first" — never an error, later
-                // instances are simply ignored, not rejected.
-                if exif.is_none() {
-                    let payload = crate::zstd_codec::decompress_chunk(chunk.flag, &chunk.data)?;
-                    exif = Some(payload);
+                if self.exif.is_none() {
+                    self.exif = Some(crate::zstd_codec::decompress_chunk(flag, data)?);
                 }
             }
             b"jSON" => {
-                // Spec section 8.4: a malformed jSON chunk's *content*
-                // must not invalidate the file — decompression failures
-                // here are still framing-level (bounded by the chunk's
-                // own declared Length, same as every other chunk type),
-                // but JsonChunk::from_payload's InvalidJsonChunk errors
-                // are deliberately swallowed rather than propagated.
-                let payload = crate::zstd_codec::decompress_chunk(chunk.flag, &chunk.data)?;
+                let payload = crate::zstd_codec::decompress_chunk(flag, data)?;
                 if let Ok(parsed) = JsonChunk::from_payload(&payload) {
-                    json_chunks.push(parsed);
+                    self.json_chunks.push(parsed);
                 }
             }
             b"iCCP" => {
-                // Single instance (spec section 4.7); mirrors eXIF's
-                // first-instance-wins handling.
-                if icc_profile.is_none() {
-                    let payload = crate::zstd_codec::decompress_chunk(chunk.flag, &chunk.data)?;
-                    icc_profile = Some(payload);
+                if self.icc_profile.is_none() {
+                    self.icc_profile = Some(crate::zstd_codec::decompress_chunk(flag, data)?);
                 }
             }
             b"xMPd" => {
-                // Single instance (spec section 4.8). A non-UTF-8 payload
-                // is a content-level problem (spec section 8.4), silently
-                // discarded rather than propagated as a decode error.
-                if xmp.is_none() {
-                    let payload = crate::zstd_codec::decompress_chunk(chunk.flag, &chunk.data)?;
+                if self.xmp.is_none() {
+                    let payload = crate::zstd_codec::decompress_chunk(flag, data)?;
                     if let Ok(parsed) = Xmpd::from_payload(&payload) {
-                        xmp = Some(parsed);
+                        self.xmp = Some(parsed);
                     }
                 }
-            }
-            b"IDAT" => {
-                if layout.is_none() {
-                    let this_bpp = if plte.is_some() { 1 } else { bpp };
-                    let built = TileLayout::new(idim, ihdr.width, ihdr.height)?;
-                    layout = Some((built, this_bpp));
-                }
-                let (layout_ref, _) = layout.as_ref().unwrap();
-                if idat_chunks.len() >= layout_ref.tile_count() {
-                    return Err(CodecError::TilingMismatch(format!(
-                        "file contains more IDAT chunks than iDIM declares tiles ({})",
-                        layout_ref.tile_count()
-                    )));
-                }
-                idat_chunks.push(chunk);
-            }
-            b"IEND" => {
-                saw_iend = true;
-                break;
             }
             other if is_critical(other) => {
                 return Err(CodecError::Format(
@@ -230,59 +211,122 @@ fn parse_chunks(buf: &[u8]) -> Result<ParsedFile> {
                 ));
             }
             _ => {
-                // Unrecognized ancillary chunk (not one of eXIF/jSON/
-                // iCCP/xMPd/iDIM/PLTE, all handled above) — spec section
-                // 8.4/3.1: a decoder may always safely skip an ancillary
-                // chunk type it doesn't understand.
+                // Unrecognized ancillary chunk — spec section 8.4/3.1: a
+                // decoder may always safely skip an ancillary chunk type
+                // it doesn't understand.
             }
+        }
+        Ok(())
+    }
+
+    /// Builds the tile layout and the effective bytes-per-pixel `IDAT`
+    /// payloads are laid out with (`1` when `PLTE` is present — `IDAT`
+    /// then holds one index byte per pixel — otherwise the direct `bpp`).
+    /// Called once, when the first `IDAT` is reached, since `iDIM`/`PLTE`
+    /// must both precede it.
+    fn build_layout(&mut self) -> Result<(TileLayout, u32)> {
+        self.seen_idat = true;
+        let effective_bpp = if self.plte.is_some() { 1 } else { self.bpp };
+        let layout = TileLayout::new(self.idim, self.ihdr.width, self.ihdr.height)?;
+        Ok((layout, effective_bpp))
+    }
+}
+
+fn missing_iend() -> CodecError {
+    CodecError::Format(cafe_format::CafeError::TruncatedFile(
+        "file ended without an IEND chunk".into(),
+    ))
+}
+
+fn missing_idat() -> CodecError {
+    CodecError::Format(cafe_format::CafeError::TruncatedFile(
+        "file contains no IDAT chunk".into(),
+    ))
+}
+
+fn too_few_idats(expected: usize, got: usize) -> CodecError {
+    CodecError::TilingMismatch(format!(
+        "iDIM declares {expected} tile(s), but only {got} IDAT chunk(s) were present"
+    ))
+}
+
+fn too_many_idats(expected: usize) -> CodecError {
+    CodecError::TilingMismatch(format!(
+        "file contains more IDAT chunks than iDIM declares tiles ({expected})"
+    ))
+}
+
+/// Runs the sequential chunk-framing/validation pass shared by
+/// [`decode_bytes`] and [`decode_bytes_parallel`]. See [`ParsedFile`]'s
+/// doc comment for why `IDAT` decompression/unfiltering itself is not
+/// done here.
+fn parse_chunks(buf: &[u8]) -> Result<ParsedFile> {
+    let mut offset = validate_signature(buf)?;
+    let (ihdr, next) = read_ihdr(buf, offset)?;
+    offset = next;
+
+    let mut state = ChunkState::new(ihdr)?;
+    let mut layout: Option<(TileLayout, u32)> = None;
+    let mut idat_chunks: Vec<cafe_format::ReadChunk> = Vec::new();
+    let mut saw_iend = false;
+
+    while offset < buf.len() {
+        let chunk = read_chunk(buf, offset)?;
+        offset = chunk.next_offset;
+
+        match &chunk.chunk_type {
+            b"IDAT" => {
+                if layout.is_none() {
+                    layout = Some(state.build_layout()?);
+                }
+                let (layout_ref, _) = layout.as_ref().unwrap();
+                if idat_chunks.len() >= layout_ref.tile_count() {
+                    return Err(too_many_idats(layout_ref.tile_count()));
+                }
+                idat_chunks.push(chunk);
+            }
+            b"IEND" => {
+                saw_iend = true;
+                break;
+            }
+            _ => state.handle_other(&chunk.chunk_type, chunk.flag, &chunk.data)?,
         }
     }
 
     if !saw_iend {
-        return Err(CodecError::Format(cafe_format::CafeError::TruncatedFile(
-            "file ended without an IEND chunk".into(),
-        )));
+        return Err(missing_iend());
     }
 
-    let (layout, effective_bpp) = layout.ok_or_else(|| {
-        CodecError::Format(cafe_format::CafeError::TruncatedFile(
-            "file contains no IDAT chunk".into(),
-        ))
-    })?;
+    let (layout, effective_bpp) = layout.ok_or_else(missing_idat)?;
     if idat_chunks.len() != layout.tile_count() {
-        return Err(CodecError::TilingMismatch(format!(
-            "iDIM declares {} tile(s), but only {} IDAT chunk(s) were present",
-            layout.tile_count(),
-            idat_chunks.len()
-        )));
+        return Err(too_few_idats(layout.tile_count(), idat_chunks.len()));
     }
-    let bytes_per_row = ihdr.width.checked_mul(effective_bpp).ok_or_else(|| {
+    let bytes_per_row = state.ihdr.width.checked_mul(effective_bpp).ok_or_else(|| {
         CodecError::Format(cafe_format::CafeError::TruncatedFile(
             "overflow computing bytes_per_row (width * bpp)".into(),
         ))
     })?;
 
     Ok(ParsedFile {
-        ihdr,
+        ihdr: state.ihdr,
         layout,
         effective_bpp,
         bytes_per_row,
-        plte,
-        exif,
-        json_chunks,
-        icc_profile,
-        xmp,
+        plte: state.plte,
+        exif: state.exif,
+        json_chunks: state.json_chunks,
+        icc_profile: state.icc_profile,
+        xmp: state.xmp,
         idat_chunks,
     })
 }
 
 /// Decodes a whole in-memory `.cafe` file into pixel bytes.
 ///
-/// Streaming (chunk-at-a-time, without requiring the whole file in memory)
-/// is deferred to a `Decoder<R>` type in a later phase (mirrors
-/// `cafe-format`'s Phase 4 decision to defer the `Read`-based chunk
-/// primitive) — this is the reference, whole-buffer path golden files are
-/// validated against.
+/// This is the reference, whole-buffer path golden files are validated
+/// against. For chunk-at-a-time decoding from any [`std::io::Read`]
+/// source, without holding the whole file in memory, see [`Decoder`] (and
+/// [`decode_reader`], its whole-image convenience wrapper).
 ///
 /// This decodes tiles one at a time, sequentially, in scan order — see
 /// [`decode_bytes_parallel`] for a version that decompresses/unfilters
@@ -389,6 +433,254 @@ pub fn decode_bytes_parallel(buf: &[u8]) -> Result<DecodedImage> {
         parsed.icc_profile,
         parsed.xmp,
     )
+}
+
+/// One decoded tile handed out by [`Decoder::next_tile`]: its position in
+/// the image and its rows of final, direct pixel bytes (palette indices
+/// already expanded, predictors already reversed).
+///
+/// `pixels` is `height` rows of `width * bytes_per_pixel` bytes each,
+/// tightly packed — the same per-sample layout as
+/// [`DecodedImage::pixels`], just for this tile's rectangle only (edge
+/// tiles may be smaller than `iDIM`'s nominal tile size, spec section 4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedTile {
+    /// 0-based position of this tile in scan order (the N-th `IDAT`).
+    pub index: usize,
+    /// Pixel-space x of the tile's left edge within the whole image.
+    pub x: u32,
+    /// Pixel-space y of the tile's top edge within the whole image.
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Streaming decoder: reads a `.cafe` file from any [`std::io::Read`]
+/// source and yields one fully decoded tile at a time (spec section 6:
+/// "Each `IDAT` is self-contained and can be decoded as soon as it
+/// arrives"), so memory use is bounded by one tile plus the metadata
+/// chunks, not by the whole file or image.
+///
+/// [`Decoder::new`] consumes the signature, `IHDR`, and every chunk up to
+/// (not including) the first `IDAT` — spec section 5 puts `iDIM`, `PLTE`
+/// and all four metadata chunks there — so [`Decoder::ihdr`],
+/// [`Decoder::tile_count`] and the metadata accessors are all valid as
+/// soon as `new` returns. [`Decoder::next_tile`] then yields tiles in scan
+/// order until `IEND`.
+///
+/// Framing and validation are shared with [`decode_bytes`] (same
+/// `ChunkState`, same ceilings, same error variants for the same
+/// malformed input), so the two entry points cannot disagree about what
+/// is a valid file. Any ancillary metadata chunk that appears *after* the
+/// first `IDAT` is still honored (as in [`decode_bytes`]) and shows up in
+/// the accessors once it has been read.
+///
+/// `R` is read in many small reads (chunk header fields are 1-4 bytes);
+/// wrap unbuffered sources such as `File` in [`std::io::BufReader`].
+///
+/// After any method returns `Err`, the decoder is fused: later calls to
+/// [`Decoder::next_tile`] return `Ok(None)` rather than trying to resume
+/// from a stream whose position is no longer meaningful.
+pub struct Decoder<R: std::io::Read> {
+    reader: R,
+    state: ChunkState,
+    layout: TileLayout,
+    effective_bpp: u32,
+    /// The first `IDAT`, already read while looking for the end of the
+    /// header chunks; handed out by the first `next_tile` call.
+    pending_idat: Option<cafe_format::StreamedChunk>,
+    tiles_decoded: usize,
+    done: bool,
+}
+
+impl<R: std::io::Read> Decoder<R> {
+    /// Reads the signature, `IHDR`, and all chunks before the first
+    /// `IDAT`. Fails if the stream ends, or hits `IEND`, before any
+    /// `IDAT` is found.
+    pub fn new(mut reader: R) -> Result<Self> {
+        cafe_format::validate_signature_from(&mut reader)?;
+        let ihdr = cafe_format::read_ihdr_from(&mut reader)?;
+        let mut state = ChunkState::new(ihdr)?;
+
+        let first_idat = loop {
+            let chunk = cafe_format::read_chunk_from(&mut reader)?.ok_or_else(missing_iend)?;
+            match &chunk.chunk_type {
+                b"IDAT" => break chunk,
+                b"IEND" => return Err(missing_idat()),
+                _ => state.handle_other(&chunk.chunk_type, chunk.flag, &chunk.data)?,
+            }
+        };
+
+        let (layout, effective_bpp) = state.build_layout()?;
+        Ok(Self {
+            reader,
+            state,
+            layout,
+            effective_bpp,
+            pending_idat: Some(first_idat),
+            tiles_decoded: 0,
+            done: false,
+        })
+    }
+
+    /// The validated image header.
+    pub fn ihdr(&self) -> &Ihdr {
+        &self.state.ihdr
+    }
+
+    /// Total number of tiles (`IDAT` chunks) this file must contain.
+    pub fn tile_count(&self) -> usize {
+        self.layout.tile_count()
+    }
+
+    /// Number of tiles already returned by [`Decoder::next_tile`].
+    pub fn tiles_decoded(&self) -> usize {
+        self.tiles_decoded
+    }
+
+    /// Raw EXIF blob, if an `eXIF` chunk has been read (first instance wins).
+    pub fn exif(&self) -> Option<&[u8]> {
+        self.state.exif.as_deref()
+    }
+
+    /// Every well-formed `jSON` chunk read so far, in file order.
+    pub fn json_chunks(&self) -> &[JsonChunk] {
+        &self.state.json_chunks
+    }
+
+    /// Raw ICC profile, if an `iCCP` chunk has been read (first instance wins).
+    pub fn icc_profile(&self) -> Option<&[u8]> {
+        self.state.icc_profile.as_deref()
+    }
+
+    /// Parsed XMP, if a valid-UTF-8 `xMPd` chunk has been read (first instance wins).
+    pub fn xmp(&self) -> Option<&Xmpd> {
+        self.state.xmp.as_ref()
+    }
+
+    /// Decodes and returns the next tile in scan order, or `Ok(None)` once
+    /// `IEND` has been reached and every declared tile was delivered.
+    pub fn next_tile(&mut self) -> Result<Option<StreamedTile>> {
+        if self.done {
+            return Ok(None);
+        }
+        match self.next_tile_inner() {
+            Ok(Some(tile)) => Ok(Some(tile)),
+            Ok(None) => {
+                self.done = true;
+                Ok(None)
+            }
+            Err(e) => {
+                self.done = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn next_tile_inner(&mut self) -> Result<Option<StreamedTile>> {
+        let chunk = loop {
+            if let Some(chunk) = self.pending_idat.take() {
+                break chunk;
+            }
+            let chunk = cafe_format::read_chunk_from(&mut self.reader)?.ok_or_else(missing_iend)?;
+            match &chunk.chunk_type {
+                b"IDAT" => break chunk,
+                b"IEND" => {
+                    if self.tiles_decoded != self.layout.tile_count() {
+                        return Err(too_few_idats(self.layout.tile_count(), self.tiles_decoded));
+                    }
+                    return Ok(None);
+                }
+                _ => self
+                    .state
+                    .handle_other(&chunk.chunk_type, chunk.flag, &chunk.data)?,
+            }
+        };
+
+        let index = self.tiles_decoded;
+        if index >= self.layout.tile_count() {
+            return Err(too_many_idats(self.layout.tile_count()));
+        }
+        let decoded = decode_tile(
+            &self.layout,
+            index,
+            chunk.flag,
+            &chunk.data,
+            self.effective_bpp,
+        )?;
+        self.tiles_decoded += 1;
+
+        // With PLTE, the decoded tile holds one index byte per pixel;
+        // callers always get direct channel bytes (spec section 4.3:
+        // expansion is purely a decoder-side concern).
+        let pixels = match &self.state.plte {
+            Some(plte) => expand_indices(&decoded.pixels, &plte.entries, plte.bytes_per_entry)?,
+            None => decoded.pixels,
+        };
+        Ok(Some(StreamedTile {
+            index,
+            x: decoded.origin_x,
+            y: decoded.origin_y,
+            width: decoded.tile_w,
+            height: decoded.tile_h,
+            pixels,
+        }))
+    }
+}
+
+/// Decodes a whole `.cafe` file from any [`std::io::Read`] source into one
+/// pixel buffer — the streaming-first counterpart of [`decode_bytes`],
+/// built on [`Decoder`] (tiles are decoded as they arrive and copied into
+/// place, so the compressed file is never held in memory all at once).
+/// Produces a [`DecodedImage`] identical to [`decode_bytes`] for the same
+/// bytes.
+pub fn decode_reader<R: std::io::Read>(reader: R) -> Result<DecodedImage> {
+    let mut decoder = Decoder::new(reader)?;
+    let ihdr = decoder.state.ihdr;
+
+    // Direct (palette-expanded) bytes per pixel, as tiles are delivered.
+    let direct_bpp = decoder.state.bpp;
+    let bytes_per_row = ihdr.width.checked_mul(direct_bpp).ok_or_else(|| {
+        CodecError::Format(cafe_format::CafeError::TruncatedFile(
+            "overflow computing bytes_per_row (width * bpp)".into(),
+        ))
+    })?;
+    let total_pixel_bytes = (ihdr.height as u64)
+        .checked_mul(bytes_per_row as u64)
+        .ok_or_else(|| {
+            CodecError::Format(cafe_format::CafeError::TruncatedFile(
+                "overflow computing total pixel buffer size".into(),
+            ))
+        })?;
+    let mut pixels = vec![0u8; total_pixel_bytes as usize];
+
+    while let Some(tile) = decoder.next_tile()? {
+        let tile_bytes_per_row = tile.width * direct_bpp;
+        copy_tile_into_slice(
+            &DecodedTile {
+                origin_x: tile.x,
+                origin_y: tile.y,
+                tile_w: tile.width,
+                tile_h: tile.height,
+                bpp: direct_bpp,
+                tile_bytes_per_row,
+                pixels: tile.pixels,
+            },
+            bytes_per_row,
+            &mut pixels,
+        );
+    }
+
+    let state = decoder.state;
+    Ok(DecodedImage {
+        ihdr: state.ihdr,
+        pixels,
+        exif: state.exif,
+        json_chunks: state.json_chunks,
+        icc_profile: state.icc_profile,
+        xmp: state.xmp,
+    })
 }
 
 /// One tile's fully decompressed+unfiltered pixel rows, plus the
@@ -1420,5 +1712,318 @@ mod tests {
         let seq = decode_bytes(&buf).unwrap();
         let par = decode_bytes_parallel(&buf).unwrap();
         assert_eq!(seq, par);
+    }
+
+    // --- Decoder<R> / decode_reader (streaming) tests ---
+
+    /// A `Read` that hands out at most one byte per call, to prove the
+    /// streaming path never assumes a read returns a full chunk field.
+    struct OneByteAtATime<'a>(&'a [u8]);
+
+    impl std::io::Read for OneByteAtATime<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() || out.is_empty() {
+                return Ok(0);
+            }
+            out[0] = self.0[0];
+            self.0 = &self.0[1..];
+            Ok(1)
+        }
+    }
+
+    fn collect_tiles(buf: &[u8]) -> (Vec<StreamedTile>, Ihdr) {
+        let mut dec = Decoder::new(buf).unwrap();
+        let ihdr = *dec.ihdr();
+        let mut tiles = Vec::new();
+        while let Some(t) = dec.next_tile().unwrap() {
+            tiles.push(t);
+        }
+        assert_eq!(dec.tiles_decoded(), dec.tile_count());
+        (tiles, ihdr)
+    }
+
+    #[test]
+    fn test_decode_reader_matches_decode_bytes_for_goldens() {
+        for name in [
+            "minimal_1x1_gray.cafe",
+            "minimal_2x2_rgba.cafe",
+            "minimal_2x2_indexed_rgb.cafe",
+            "minimal_1x1_gray_with_metadata.cafe",
+        ] {
+            let buf = read_golden(name);
+            assert_eq!(
+                decode_reader(buf.as_slice()).unwrap(),
+                decode_bytes(&buf).unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_decode_reader_matches_decode_bytes_tiled_and_partial() {
+        for (w, h, ct, tile) in [
+            (8, 8, COLOR_TYPE_GRAY, None),
+            (32, 32, COLOR_TYPE_RGBA, Some((4, 4))),
+            (5, 5, COLOR_TYPE_GRAY, Some((2, 2))),
+            (37, 19, COLOR_TYPE_RGBA, Some((8, 4))),
+        ] {
+            let (buf, raw) = encode_test_image(w, h, ct, tile);
+            let img = decode_reader(buf.as_slice()).unwrap();
+            assert_eq!(img, decode_bytes(&buf).unwrap());
+            assert_eq!(img.pixels, raw);
+        }
+    }
+
+    #[test]
+    fn test_decode_reader_z_order_matches_decode_bytes() {
+        let raw: Vec<u8> = (0..(16 * 16 * 4)).map(|i| (i * 13 % 251) as u8).collect();
+        let buf = crate::encoder::encode_bytes(
+            16,
+            16,
+            8,
+            SAMPLE_FORMAT_UINT,
+            COLOR_TYPE_RGBA,
+            &raw,
+            crate::encoder::EncoderOptions {
+                tile_size: Some((4, 4)),
+                scan_order: cafe_format::constants::SCAN_ORDER_Z_ORDER,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let img = decode_reader(buf.as_slice()).unwrap();
+        assert_eq!(img, decode_bytes(&buf).unwrap());
+        assert_eq!(img.pixels, raw);
+    }
+
+    #[test]
+    fn test_decode_reader_palette_matches_decode_bytes() {
+        use cafe_format::constants::COLOR_TYPE_RGB;
+        let pixels: Vec<u8> = (0..(8 * 8))
+            .flat_map(|i| {
+                if i % 3 == 0 {
+                    [255u8, 0, 0]
+                } else {
+                    [0, 255, 0]
+                }
+            })
+            .collect();
+        let pal = crate::palette::build_palette(&pixels, 3).unwrap();
+        let buf = crate::encoder::encode_bytes(
+            8,
+            8,
+            8,
+            SAMPLE_FORMAT_UINT,
+            COLOR_TYPE_RGB,
+            &pal.indices,
+            crate::encoder::EncoderOptions {
+                palette: Some(pal.entries.clone()),
+                tile_size: Some((4, 4)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let img = decode_reader(buf.as_slice()).unwrap();
+        assert_eq!(img, decode_bytes(&buf).unwrap());
+        assert_eq!(img.pixels, pixels);
+    }
+
+    #[test]
+    fn test_decoder_handles_one_byte_reads() {
+        let (buf, raw) = encode_test_image(20, 12, COLOR_TYPE_RGBA, Some((8, 8)));
+        let img = decode_reader(OneByteAtATime(&buf)).unwrap();
+        assert_eq!(img.pixels, raw);
+        assert_eq!(img, decode_bytes(&buf).unwrap());
+    }
+
+    #[test]
+    fn test_decoder_yields_tiles_in_scan_order_with_correct_geometry() {
+        // 5x5 with 2x2 tiles: 3x3 grid, edge tiles partial, row-major.
+        let (buf, raw) = encode_test_image(5, 5, COLOR_TYPE_GRAY, Some((2, 2)));
+        let (tiles, ihdr) = collect_tiles(&buf);
+        assert_eq!(tiles.len(), 9);
+        let expected = [
+            (0, 0, 2, 2),
+            (2, 0, 2, 2),
+            (4, 0, 1, 2),
+            (0, 2, 2, 2),
+            (2, 2, 2, 2),
+            (4, 2, 1, 2),
+            (0, 4, 2, 1),
+            (2, 4, 2, 1),
+            (4, 4, 1, 1),
+        ];
+        for (i, (t, (x, y, w, h))) in tiles.iter().zip(expected).enumerate() {
+            assert_eq!(
+                (t.index, t.x, t.y, t.width, t.height),
+                (i, x, y, w, h),
+                "tile {i}"
+            );
+            assert_eq!(t.pixels.len() as u32, w * h);
+            // Each tile's pixels must equal that rectangle of the source.
+            for row in 0..h {
+                for col in 0..w {
+                    let src = ((y + row) * ihdr.width + x + col) as usize;
+                    assert_eq!(t.pixels[(row * w + col) as usize], raw[src]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_decoder_header_and_metadata_available_before_first_tile() {
+        let buf = read_golden("minimal_1x1_gray_with_metadata.cafe");
+        let dec = Decoder::new(buf.as_slice()).unwrap();
+        assert_eq!(dec.ihdr().width, 1);
+        assert_eq!(dec.tile_count(), 1);
+        assert_eq!(dec.tiles_decoded(), 0);
+        assert_eq!(dec.exif(), Some(b"fake exif bytes".as_slice()));
+        assert_eq!(dec.json_chunks().len(), 1);
+        assert_eq!(
+            dec.icc_profile(),
+            Some(b"fake icc profile bytes".as_slice())
+        );
+        assert_eq!(dec.xmp().unwrap().xml, "<x:xmpmeta></x:xmpmeta>");
+    }
+
+    #[test]
+    fn test_decoder_fused_after_end_and_after_error() {
+        let buf = read_golden("minimal_1x1_gray.cafe");
+        let mut dec = Decoder::new(buf.as_slice()).unwrap();
+        assert!(dec.next_tile().unwrap().is_some());
+        assert!(dec.next_tile().unwrap().is_none());
+        assert!(dec.next_tile().unwrap().is_none());
+
+        // Truncate before IEND: first tile decodes, then the error, then fused.
+        let mut cut = read_golden("minimal_2x2_rgba.cafe");
+        cut.truncate(cut.len() - 12); // drop the whole IEND chunk
+        let mut dec = Decoder::new(cut.as_slice()).unwrap();
+        assert!(dec.next_tile().unwrap().is_some());
+        assert!(matches!(
+            dec.next_tile(),
+            Err(CodecError::Format(cafe_format::CafeError::TruncatedFile(_)))
+        ));
+        assert!(dec.next_tile().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_decoder_rejects_same_malformed_goldens_as_decode_bytes() {
+        for name in [
+            "bad_signature.cafe",
+            "truncated_header.cafe",
+            "crc_mismatch.cafe",
+            "invalid_ihdr_zero_width.cafe",
+            "forged_length.cafe",
+            "wrong_first_chunk.cafe",
+            "plte_entry_count_zero.cafe",
+        ] {
+            let buf = read_malformed(name);
+            let streamed = decode_reader(buf.as_slice()).unwrap_err();
+            let whole = decode_bytes(&buf).unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&streamed),
+                std::mem::discriminant(&whole),
+                "{name}: streamed={streamed:?} whole={whole:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_decoder_new_rejects_file_with_no_idat() {
+        let ihdr = gray_2x2_ihdr();
+        let mut buf = SIGNATURE.to_vec();
+        buf.extend(ihdr.to_chunk_bytes());
+        buf.extend(write_chunk(b"IEND", 0x00, b""));
+        assert!(matches!(
+            Decoder::new(buf.as_slice()),
+            Err(CodecError::Format(cafe_format::CafeError::TruncatedFile(_)))
+        ));
+    }
+
+    #[test]
+    fn test_decoder_rejects_too_many_and_too_few_idats() {
+        // Too many: no iDIM (1 tile) but two IDATs.
+        let ihdr = Ihdr {
+            width: 1,
+            height: 1,
+            ..gray_2x2_ihdr()
+        };
+        let mut buf = SIGNATURE.to_vec();
+        buf.extend(ihdr.to_chunk_bytes());
+        buf.extend(write_chunk(b"IDAT", 0x00, &[0u8, 5]));
+        buf.extend(write_chunk(b"IDAT", 0x00, &[0u8, 6]));
+        buf.extend(write_chunk(b"IEND", 0x00, b""));
+        let mut dec = Decoder::new(buf.as_slice()).unwrap();
+        assert!(dec.next_tile().unwrap().is_some());
+        assert!(matches!(
+            dec.next_tile(),
+            Err(CodecError::TilingMismatch(_))
+        ));
+
+        // Too few: iDIM declares 4 tiles, only 1 IDAT, then IEND.
+        let ihdr = Ihdr {
+            width: 4,
+            height: 4,
+            ..gray_2x2_ihdr()
+        };
+        let buf = build_file(
+            &ihdr,
+            0x00,
+            &[0u8, 1, 2, 0u8, 3, 4],
+            Some((2, 2, 2, 2, 0)),
+            true,
+        );
+        let mut dec = Decoder::new(buf.as_slice()).unwrap();
+        assert!(dec.next_tile().unwrap().is_some());
+        assert!(matches!(
+            dec.next_tile(),
+            Err(CodecError::TilingMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn test_decoder_rejects_idim_after_first_idat() {
+        let ihdr = gray_2x2_ihdr();
+        let mut buf = SIGNATURE.to_vec();
+        buf.extend(ihdr.to_chunk_bytes());
+        buf.extend(write_chunk(b"IDAT", 0x00, &[0u8, 10, 20, 0u8, 30, 40]));
+        let idim = [0u8, 2, 0, 2, 0, 1, 0, 1, 0];
+        buf.extend(write_chunk(b"iDIM", 0x00, &idim));
+        buf.extend(write_chunk(b"IEND", 0x00, b""));
+        let mut dec = Decoder::new(buf.as_slice()).unwrap();
+        // The out-of-order iDIM is hit while looking for the next chunk
+        // after the (valid, single-tile) first IDAT was delivered.
+        assert!(dec.next_tile().unwrap().is_some());
+        assert!(matches!(
+            dec.next_tile(),
+            Err(CodecError::TilingMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn test_decoder_forged_huge_length_does_not_allocate_declared_size() {
+        // Valid signature + IHDR, then a chunk header claiming ~512 MiB of
+        // Data followed by nothing. Must fail promptly as truncated.
+        let ihdr = gray_2x2_ihdr();
+        let mut buf = SIGNATURE.to_vec();
+        buf.extend(ihdr.to_chunk_bytes());
+        buf.extend_from_slice(&(512u32 * 1024 * 1024).to_be_bytes());
+        buf.extend_from_slice(b"IDAT");
+        buf.push(0x00);
+        assert!(matches!(
+            Decoder::new(buf.as_slice()),
+            Err(CodecError::Format(cafe_format::CafeError::TruncatedFile(_)))
+        ));
+    }
+
+    #[test]
+    fn test_decode_reader_never_panics_on_every_truncation_of_a_valid_file() {
+        let (buf, _) = encode_test_image(9, 9, COLOR_TYPE_RGBA, Some((4, 4)));
+        for len in 0..buf.len() {
+            assert!(
+                decode_reader(&buf[..len]).is_err(),
+                "truncation to {len} bytes must be an error"
+            );
+        }
     }
 }

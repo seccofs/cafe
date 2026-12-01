@@ -1746,6 +1746,85 @@ binaries.
       workspace tests (324), `cargo fmt --all --check`, and
       `cargo clippy --all-targets -- -D warnings` pass cleanly.
 
+- [x] **Streaming `Decoder<R>` (post-unsafe-removal follow-up).** Spec
+      section 6 ("Each `IDAT` is self-contained and can be decoded as soon
+      as it arrives") and the project's "one streaming-first API" principle
+      always called for a `Read`-based decoder to mirror the streaming
+      `Encoder<W>`; Phase 4/5 deferred it, leaving `decode_bytes` (whole
+      file in memory) as the only decode entry point. This phase closes
+      that gap without touching the format.
+
+      **`cafe-format` (streaming primitives):** `read_chunk_from`/
+      `StreamedChunk`, `read_ihdr_from` and `validate_signature_from` are
+      the `std::io::Read` counterparts of `read_chunk`/`read_ihdr`/
+      `validate_signature`, applying the same CRC check, chunk-type
+      validation and `MAX_DECOMPRESSED_CHUNK_SIZE` ceiling. `read_chunk_from`
+      distinguishes a clean EOF at a chunk boundary (`Ok(None)`) from a
+      chunk cut short mid-field (`TruncatedFile`). One deliberate
+      difference from the slice path, and a real hardening rather than a
+      port: a stream has no length to bound a forged `Length` field
+      against, so allocating `vec![0; length]` up front would let a
+      ~13-byte header force a 1 GiB allocation (CWE-789). `Data` is
+      instead read through `Read::take(length).read_to_end(..)`, so memory
+      grows only with bytes the stream actually delivers (covered by two
+      tests: a 512 MiB declared length with a 4-byte stream fails as
+      `TruncatedFile` without allocating anything close to that).
+
+      **`cafe-codec` (`Decoder<R>`):** `Decoder::new(reader)` consumes the
+      signature, `IHDR` and every chunk before the first `IDAT` (`iDIM`,
+      `PLTE`, metadata — spec section 5's order puts them all there), so
+      `ihdr()`, `tile_count()` and the metadata accessors are valid
+      immediately; `next_tile()` then yields one `StreamedTile` (`index`,
+      pixel-space `x`/`y`, `width`/`height`, direct palette-expanded
+      `pixels`) per `IDAT` in scan order and `Ok(None)` after a clean
+      `IEND`. Memory is bounded by one tile plus metadata, not the file.
+      The decoder is *fused*: after any `Err`, later `next_tile` calls
+      return `Ok(None)`, since the stream position is no longer
+      meaningful. `decode_reader(reader)` is the whole-image convenience
+      wrapper built on it, producing a `DecodedImage` identical to
+      `decode_bytes`. The `Encoder<W>`/`Decoder<R>` pair is now symmetric.
+
+      **No duplicated validation (the main design point):** the
+      per-chunk rules that used to live inline in `parse_chunks` — duplicate
+      and out-of-order `iDIM`/`PLTE`, first-instance-wins `eXIF`/`iCCP`/
+      `xMPd`, silent discard of malformed ancillary *content* (spec section
+      8.4), unknown-critical-chunk rejection, unknown-ancillary skipping —
+      were extracted into one private `ChunkState::handle_other` (plus
+      `build_layout` and shared error constructors) that both `parse_chunks`
+      and `Decoder` call. The slice and stream paths therefore cannot drift
+      on what is a valid file; the pre-existing 43 `decoder` tests passed
+      unchanged after the extraction, before any streaming code existed.
+
+      **Tests (32 new, 356 total, up from 324):** in `cafe-codec`'s
+      `decoder`: `decode_reader` == `decode_bytes` across all four valid
+      goldens, tiled/partial-edge/Z-order/palette round-trips, a reader
+      that returns one byte per `read`, tile geometry and scan order for a
+      5x5/2x2 partial-edge grid checked pixel-by-pixel against the source,
+      header/metadata available before the first tile, fusing after both
+      end and error, every malformed golden rejected with the same error
+      variant as `decode_bytes`, no-`IDAT`, too-many/too-few `IDAT`s,
+      `iDIM` after the first `IDAT`, a forged 512 MiB `Length`, and
+      "every truncation of a valid file is an error, never a panic". In
+      `tests/decode_robustness.rs`, the existing exhaustive truncation and
+      single-bit-flip sweeps of the golden file now also assert that
+      `decode_reader` reaches the same accept/reject verdict as
+      `decode_bytes` (and the same pixels when both accept) — the check
+      most likely to expose a future divergence between the two paths. The
+      libFuzzer `decode_fuzz` harness asserts the same agreement. `cafe-
+      format` gained the large-declared-length test above.
+
+      **Not done, on purpose:** no parallel streaming (tile-at-a-time is
+      the point; `decode_bytes_parallel` remains the multi-core path), no
+      async/`AsyncRead` variant, and `cafe-cli` still reads whole files —
+      no benchmark or user need yet justified changing it. Also corrected
+      doc comments that still described shipped work as deferred
+      (`predictor.rs`'s "scalar-only for now", `simd/mod.rs`/`neon.rs`,
+      `zstd_codec.rs`'s per-image budget note, `cafe-bench`'s and
+      `cafe-codec`'s module docs). All workspace tests (356), `cargo fmt
+      --all --check`, `cargo clippy --workspace --all-targets -- -D
+      warnings`, `cargo doc --workspace --no-deps` with `RUSTDOCFLAGS=-D
+      warnings`, and `cargo +nightly check --manifest-path
+      fuzz/Cargo.toml` pass cleanly.
 ## Commands
 
 ```bash

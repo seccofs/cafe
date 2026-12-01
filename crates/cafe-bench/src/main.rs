@@ -8,7 +8,7 @@
 //! deferred to avoid pulling in C-library bindings before there is a real
 //! need to compare against them (see AGENTS.md).
 //!
-//! Status: phase 6 (`AGENTS.md`) — `cafe_codec::encode_bytes` now exists,
+//! Status: `cafe_codec::encode_bytes` exists (see `AGENTS.md`),
 //! so `measure()` reports real CAFE sizes alongside PNG and the naive
 //! raw-ZSTD floor. This binary still runs a small in-memory synthetic
 //! matrix (gradient/checkerboard/noise x a few sizes) rather than walking

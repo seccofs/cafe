@@ -28,7 +28,7 @@ encode/decode, and metadata chunks (`cafe-codec`), fuzzing/proptest
 robustness coverage, a real CLI (`cafe-cli`: `inspect`/`verify`/`explain`/
 `benchmark` plus `cafe-encode`/`cafe-decode`, both with HDR/16-bit/metadata
 support), and a benchmark harness (`cafe-bench`) are all implemented and
-tested (327 tests across the workspace).
+tested (356 tests across the workspace).
 
 Running `cargo run -p cafe-cli --bin cafe -- benchmark` against the full
 24-entry `corpus/manifest.json` (8 synthetic gradient/pixelart/texture/
@@ -289,6 +289,25 @@ for tile_pixels in tiles_in_scan_order {
 }
 
 let _file = encoder.finish()?; // writes IEND
+```
+
+The decoding side mirrors this: `cafe_codec::Decoder<R>` reads from any
+`std::io::Read` and yields one fully decoded tile at a time, so memory
+use is bounded by one tile rather than the whole file. `decode_reader`
+is the whole-image convenience wrapper (identical output to
+`decode_bytes`).
+
+```rust
+use cafe_codec::Decoder;
+use std::{fs::File, io::BufReader};
+
+let mut decoder = Decoder::new(BufReader::new(File::open("input.cafe")?))?;
+println!("{}x{}, {} tiles", decoder.ihdr().width, decoder.ihdr().height, decoder.tile_count());
+
+while let Some(tile) = decoder.next_tile()? {
+    // tile.x / tile.y / tile.width / tile.height locate it in the image;
+    // tile.pixels holds its rows of direct (palette-expanded) pixel bytes.
+}
 ```
 
 For multi-tile images, `encode_bytes_parallel`/`decode_bytes_parallel`

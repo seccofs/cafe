@@ -1,5 +1,5 @@
 //! SIMD fast paths for the predictor filters (spec section 4.4.1),
-//! deferred from v0.1 to 0.2 per `AGENTS.md`'s "scalar-is-reference,
+//! added in 0.2 (deferred at v0.1) per `AGENTS.md`'s "scalar-is-reference,
 //! SIMD-is-optimization" architecture: [`crate::predictor`]'s scalar
 //! functions remain the format-defining reference implementation and are
 //! never bypassed for correctness, only for throughput, and every SIMD

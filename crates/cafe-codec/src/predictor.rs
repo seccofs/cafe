@@ -2,9 +2,10 @@
 //! entropy *before* ZSTD compression by predicting each sample byte from
 //! already-known causal neighbors and storing only the residual.
 //!
-//! Scalar-only for now (SIMD fast paths deferred to 0.2, per `AGENTS.md`)
-//! — this module is the scalar reference the SIMD paths will eventually
-//! need to match.
+//! [`filter_row_scalar`]/[`unfilter_row_scalar`] are the format-defining
+//! scalar reference; [`filter_row`]/[`unfilter_row`] transparently use the
+//! AVX2/NEON fast paths in `crate::simd` where they apply, producing
+//! byte-identical output (enforced by `tests/simd_parity.rs`).
 
 use crate::error::{CodecError, Result};
 

@@ -5,7 +5,7 @@
 //! `fuzz/fuzz_targets/decode_fuzz.rs` checks continuously against
 //! arbitrary bytes (spec section 8.1).
 
-use cafe_codec::decode_bytes;
+use cafe_codec::{decode_bytes, decode_reader};
 
 /// Completely empty buffer.
 #[test]
@@ -142,7 +142,10 @@ fn test_decode_truncated_golden_at_every_offset_never_panics() {
     let full = std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {path:?}: {e}"));
 
     for len in 0..=full.len() {
-        let _ = decode_bytes(&full[..len]);
+        let whole = decode_bytes(&full[..len]);
+        // The streaming decoder must reach the same verdict on every prefix.
+        let streamed = decode_reader(&full[..len]);
+        assert_eq!(whole.is_ok(), streamed.is_ok(), "prefix length {len}");
     }
 }
 
@@ -163,7 +166,16 @@ fn test_decode_bitflipped_golden_never_panics() {
         for bit in 0..8u8 {
             let mut mutated = full.clone();
             mutated[i] ^= 1 << bit;
-            let _ = decode_bytes(&mutated);
+            let whole = decode_bytes(&mutated);
+            let streamed = decode_reader(mutated.as_slice());
+            assert_eq!(
+                whole.is_ok(),
+                streamed.is_ok(),
+                "byte {i} bit {bit}: whole={whole:?} streamed={streamed:?}"
+            );
+            if let (Ok(a), Ok(b)) = (whole, streamed) {
+                assert_eq!(a, b);
+            }
         }
     }
 }

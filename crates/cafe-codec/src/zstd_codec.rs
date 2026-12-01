@@ -76,8 +76,9 @@ pub fn decompress_with_limit(flag: u8, data: &[u8], limit: u64) -> Result<Vec<u8
 /// [`decompress_with_limit`] with a tighter, IHDR-derived budget when the
 /// expected output size is known (e.g. one `IDAT`'s worth of pixels) —
 /// this is the coarse per-chunk ceiling alone, without accumulated
-/// per-image budget tracking across multiple `IDAT`s (deferred until this
-/// crate actually needs it).
+/// per-image budget tracking across multiple `IDAT`s (not needed so far:
+/// every `IDAT` is already bounded individually, and the tile count is
+/// capped by `MAX_TILE_COUNT`).
 pub fn decompress_chunk(flag: u8, data: &[u8]) -> Result<Vec<u8>> {
     decompress_with_limit(flag, data, MAX_DECOMPRESSED_CHUNK_SIZE)
 }
